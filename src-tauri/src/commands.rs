@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use buddy_switch_core::modules::{
     account, app_prefs, auth_file, backup, cache, capability, checkin, client_limits,
     client_settings, codebuddy_cli, codebuddy_memory, config, credit_usage, credits, diagnostics,
-    export_import, gateway_ledger, migrate, oauth, process, programs, qoder, refresh,
-    region::Region, region::RegionFilter, rotate, runtime_log, session, session_bundle, skill,
-    switch, token_daily, token_stats, trae, travel, update, vscode_session,
+    export_import, external_credits, gateway_ledger, migrate, oauth, process, programs, qoder,
+    refresh, region::Region, region::RegionFilter, rotate, runtime_log, session, session_bundle,
+    skill, switch, token_daily, token_stats, trae, travel, update, vscode_session,
 };
 use tauri::{Emitter, Manager};
 // P5 §2.5 第 (2) 条：capability **默认拒绝**。表数据只在 core（`product_spec`），本文件只查表。
@@ -2160,6 +2160,85 @@ pub async fn get_credit_statistics(refresh: Option<bool>, region: Option<String>
     credit_usage::get_statistics_for_filter(filter, refresh.unwrap_or(false)).await
 }
 
+/// 第三方积分来源账号列表；结果不包含 Cookie / Token。
+#[tauri::command]
+pub fn get_external_credit_accounts() -> Result<Value, String> {
+    external_credits::list_accounts()
+}
+
+#[tauri::command]
+pub fn get_external_credit_accounts_for_provider(provider: String) -> Result<Value, String> {
+    external_credits::list_accounts_for(Some(&provider))
+}
+
+/// 添加第三方积分来源账号。凭据只落入本机权限收紧的数据文件。
+#[tauri::command(rename_all = "camelCase")]
+pub fn add_external_credit_account(
+    provider: String,
+    name: String,
+    credential: String,
+    refresh_credential: Option<String>,
+) -> Result<Value, String> {
+    external_credits::add_account(&provider, &name, &credential, refresh_credential.as_deref())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn remove_external_credit_account(account_id: String) -> Result<Value, String> {
+    external_credits::remove_account(&account_id)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn remove_external_credit_provider_account(
+    provider: String,
+    account_id: String,
+) -> Result<Value, String> {
+    external_credits::remove_account_for(&account_id, Some(&provider))
+}
+
+#[tauri::command]
+pub async fn refresh_external_credits() -> Result<Value, String> {
+    external_credits::refresh_all().await
+}
+
+#[tauri::command]
+pub async fn refresh_external_credit_provider(provider: String) -> Result<Value, String> {
+    external_credits::refresh_provider(Some(&provider)).await
+}
+
+#[tauri::command]
+pub fn get_external_gateway_status(provider: String) -> Result<Value, String> {
+    let provider = buddy_switch_gateway::external::Provider::parse(&provider)?;
+    buddy_switch_gateway::external::runtime().status(provider)
+}
+
+#[tauri::command]
+pub async fn get_external_gateway_models(provider: String) -> Result<Value, String> {
+    let provider = buddy_switch_gateway::external::Provider::parse(&provider)?;
+    buddy_switch_gateway::external::models_snapshot(provider).await
+}
+
+#[tauri::command]
+pub fn get_external_gateway_usage(provider: String) -> Result<Value, String> {
+    let provider = buddy_switch_gateway::external::Provider::parse(&provider)?;
+    buddy_switch_gateway::external::usage_snapshot(provider)
+}
+
+#[tauri::command]
+pub async fn start_external_gateway(provider: String) -> Result<Value, String> {
+    let provider = buddy_switch_gateway::external::Provider::parse(&provider)?;
+    buddy_switch_gateway::external::runtime()
+        .start(provider)
+        .await
+}
+
+#[tauri::command]
+pub async fn stop_external_gateway(provider: String) -> Result<Value, String> {
+    let provider = buddy_switch_gateway::external::Provider::parse(&provider)?;
+    buddy_switch_gateway::external::runtime()
+        .stop(provider)
+        .await
+}
+
 #[tauri::command]
 pub async fn get_token_statistics(
     days: Option<i64>,
@@ -3087,10 +3166,18 @@ pub async fn save_api_key_plaintext(id: String, plaintext: String) -> Result<Val
 #[tauri::command]
 pub async fn revoke_api_key(id: String) -> Result<Value, String> {
     let state = gateway::shared_state();
-    tauri::async_runtime::spawn_blocking(move || state.keys.revoke(&id))
-        .await
-        .map_err(|error| format!("吊销 Key 失败: {error}"))?
-        .map(|()| json!({ "ok": true }))
+    tauri::async_runtime::spawn_blocking(move || {
+        if state.keys.would_lock_out(&id) {
+            return Err(
+                "这是最后一把启用中的 API Key，吊销后所有客户端都会立即失效；请先新建一把。"
+                    .to_string(),
+            );
+        }
+        state.keys.revoke(&id)
+    })
+    .await
+    .map_err(|error| format!("吊销 Key 失败: {error}"))?
+    .map(|()| json!({ "ok": true }))
 }
 
 /// POST /api/gateway/keys/restore —— 撤销吊销（清 `revoked_at`，Key 重新可用）。
@@ -4656,10 +4743,18 @@ pub async fn revoke_trae_api_key(id: String) -> Result<Value, String> {
         return Err("缺少 id".to_string());
     }
     let state = trae_gateway::shared_state();
-    tauri::async_runtime::spawn_blocking(move || state.key_store.revoke(&id))
-        .await
-        .map_err(|error| format!("吊销 Key 失败: {error}"))?
-        .map(|()| json!({ "ok": true }))
+    tauri::async_runtime::spawn_blocking(move || {
+        if state.key_store.would_lock_out(&id) {
+            return Err(
+                "这是最后一把启用中的 API Key，吊销后所有客户端都会立即失效；请先新建一把。"
+                    .to_string(),
+            );
+        }
+        state.key_store.revoke(&id)
+    })
+    .await
+    .map_err(|error| format!("吊销 Key 失败: {error}"))?
+    .map(|()| json!({ "ok": true }))
 }
 
 /// POST /api/trae/gateway/keys/policy —— 更新某把 Trae Key 的策略（issue #76）。
@@ -5519,10 +5614,18 @@ pub async fn save_unified_api_key_plaintext(
 #[tauri::command]
 pub async fn revoke_unified_api_key(id: String) -> Result<Value, String> {
     let state = unified_gateway::shared_state();
-    tauri::async_runtime::spawn_blocking(move || state.keys.revoke(&id))
-        .await
-        .map_err(|error| format!("吊销统一密钥失败: {error}"))?
-        .map(|()| json!({ "ok": true }))
+    tauri::async_runtime::spawn_blocking(move || {
+        if state.keys.would_lock_out(&id) {
+            return Err(
+                "这是最后一把启用中的 API Key，吊销后所有客户端都会立即失效；请先新建一把。"
+                    .to_string(),
+            );
+        }
+        state.keys.revoke(&id)
+    })
+    .await
+    .map_err(|error| format!("吊销统一密钥失败: {error}"))?
+    .map(|()| json!({ "ok": true }))
 }
 
 /// POST /api/unified-gateway/keys/policy —— 更新某把统一 Key 的策略（issue #76）。
@@ -6189,10 +6292,18 @@ pub async fn revoke_qoder_api_key(id: String) -> Result<Value, String> {
         return Err("缺少 id".to_string());
     }
     let state = qoder_gateway::shared_state();
-    tauri::async_runtime::spawn_blocking(move || state.key_store.revoke(&id))
-        .await
-        .map_err(|error| format!("吊销 Key 失败: {error}"))?
-        .map(|()| json!({ "ok": true }))
+    tauri::async_runtime::spawn_blocking(move || {
+        if state.key_store.would_lock_out(&id) {
+            return Err(
+                "这是最后一把启用中的 API Key，吊销后所有客户端都会立即失效；请先新建一把。"
+                    .to_string(),
+            );
+        }
+        state.key_store.revoke(&id)
+    })
+    .await
+    .map_err(|error| format!("吊销 Key 失败: {error}"))?
+    .map(|()| json!({ "ok": true }))
 }
 
 /// POST /api/qoder/gateway/keys/policy —— 更新某把 Qoder Key 的策略（issue #76）。

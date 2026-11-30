@@ -28,7 +28,16 @@ import type {
   TraeTokenBucket,
   TraeTokenStatistics,
 } from "@/lib/trae-types";
-import { balanceSeries, calendarWindowKeys, creditBars, dateAxisLabel, type BalancePoint, type CreditDailyBar, type ModelSlice } from "@/lib/usage-charts";
+import {
+  balanceSeries,
+  calendarWindowKeys,
+  creditBars,
+  dateAxisLabel,
+  hourAxisLabel,
+  type BalancePoint,
+  type CreditDailyBar,
+  type ModelSlice,
+} from "@/lib/usage-charts";
 import type { UsageWindow } from "@/lib/usage-window";
 
 /** Trae 的桶缺 WorkBuddy 的缓存三件套 ⇒ 补 0 / `null`，字段**严格同形**。 */
@@ -125,7 +134,7 @@ export function traeCreditBars(
         const point = byHour.get(hour);
         return {
           date: `${today}-${String(hour).padStart(2, "0")}`,
-          label: `${String(hour).padStart(2, "0")}:00`,
+          label: hourAxisLabel(`${today}-${String(hour).padStart(2, "0")}`),
           inAmt: point?.earned ?? 0,
           outAmt: point?.consumed ?? 0,
         };

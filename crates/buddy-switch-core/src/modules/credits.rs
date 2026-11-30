@@ -370,18 +370,64 @@ fn enterprise_usage_resource(response: &Value, now: i64) -> Option<Value> {
     }))
 }
 
-fn response_error(response: &Value) -> String {
+/// 上游把「会话已被吊销」与「token 过期」报成同一个 401，但用户的下一步完全不同：
+///
+/// - **过期**：等下一次自动刷新即可（`ensure_fresh_token_for` 会处理）；
+/// - **吊销**（refresh token 被服务端作废，例如本机客户端登录了别的会话）：
+///   刷新**永远**不会成功，只能从本机导入或重新登录。
+///
+/// 判据取上游业务码 12153 与 `invalid_grant: refresh token revoked` 文案 —— #246 的现场
+/// 就是「本地 expiresAt 还有 27 天，服务端已吊销」，光看到期时间永远发现不了。
+fn is_session_revoked(response: &Value) -> bool {
+    if response_code(response) == Some(12153) {
+        return true;
+    }
+    let text = response_error_text(response).to_lowercase();
+    text.contains("invalid_grant") || text.contains("refresh token revoked")
+}
+
+/// 上游响应里的可读文案（message / msg / data.message / data.msg 四选一）。
+fn response_error_text(response: &Value) -> String {
     let nested = response.get("data").filter(|value| value.is_object());
-    let code = response_code(response).unwrap_or(-1);
     response
         .get("message")
         .or_else(|| response.get("msg"))
         .or_else(|| nested.and_then(|value| value.get("message")))
         .or_else(|| nested.and_then(|value| value.get("msg")))
         .and_then(|value| value.as_str())
-        .filter(|message| !message.trim().is_empty())
-        .map(|message| message.chars().take(160).collect::<String>())
-        .unwrap_or_else(|| format!("积分查询失败（code={code}）"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 凭据被拒时给用户**能照做**的中文文案，不再回显 openresty / APISIX 的整页标题。
+///
+/// issue #246：卡片原本直接显示「服务端返回 HTML 错误页：401 Authorization Required」，
+/// 用户既不知道发生了什么，也不知道该点哪里。这里按「能不能自愈」分两档：
+///
+/// - 吊销 ⇒ 只能导入 / 重新登录（刷新无效）；
+/// - 其余 401/403 ⇒ 提示重新登录或从本机导入。
+fn unauthorized_user_message(revoked: bool) -> String {
+    if revoked {
+        "该账号的登录会话已被服务端吊销（本地显示的到期时间不再可信）。下一步：在 WorkBuddy 客户端里确认登录同一账号后，用「从本机导入」覆盖该条目；或直接重新扫码登录。自动刷新无法恢复这种状态。"
+            .to_string()
+    } else {
+        "该账号的登录凭据被服务端拒绝。下一步：重新登录该账号，或用「从本机导入」覆盖成本机客户端当前的登录态。"
+            .to_string()
+    }
+}
+
+fn response_error(response: &Value) -> String {
+    let code = response_code(response).unwrap_or(-1);
+    let revoked = is_session_revoked(response);
+    if code == 401 || code == 403 || revoked {
+        return unauthorized_user_message(revoked);
+    }
+    let message = response_error_text(response);
+    if message.trim().is_empty() {
+        format!("积分查询失败（code={code}）")
+    } else {
+        message.chars().take(160).collect::<String>()
+    }
 }
 
 fn response_code(response: &Value) -> Option<i64> {
@@ -733,6 +779,30 @@ async fn fetch_enterprise_user_usage_for(region: Region, account: &Value) -> Val
     post_with_account_tenant_policy(region, account, &url, json!({}), false).await
 }
 
+/// 取企业月度配额并折成一条资源；条件不满足时返回 `None`，由调用方决定后续语义。
+///
+/// 覆盖两种「个人资源为空」的场景：三条新接口返回空包（还没走到旧接口就先命中），
+/// 以及旧接口也返回空（走到函数末尾的兜底）。
+async fn try_enterprise_quota_resource(region: Region, account: &Value, now: i64) -> Option<Value> {
+    if region != Region::Cn || enterprise_id(account).is_none() {
+        return None;
+    }
+    let usage = fetch_enterprise_user_usage_for(region, account).await;
+    if !is_success(&usage) {
+        return None;
+    }
+    enterprise_usage_resource(&usage, now)
+}
+
+/// 个人资源为空时，是否该再探一次企业月度配额。
+///
+/// 判据只看账号带不带 `enterpriseId`，**不看响应内容**：个人账号带上企业 ID 去请求
+/// 同样返回 200 和 `limitNum`（只是 `credit=0`），从响应反推会把个人账号误判成企业账号。
+/// 个人账号返回 false，保持「空包即无额度」的原语义，也不多发请求。
+fn should_probe_enterprise_quota(resources: &[Value], account: &Value) -> bool {
+    resources.is_empty() && enterprise_id(account).is_some()
+}
+
 fn merge_resources(summary_resources: Vec<Value>, detail_resources: Vec<Value>) -> Vec<Value> {
     let detail_codes: HashSet<String> = detail_resources
         .iter()
@@ -888,6 +958,61 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
     get_credit_expiry_for(Region::Cn, account).await
 }
 
+/// 给账号落「会话已被吊销」标记（issue #246 / 总览 #247）。
+///
+/// ## 为什么只读路径也要落盘
+///
+/// `get_credit_expiry_for` 本来不该改账号库。但「服务端明确拒绝了这个账号的凭据」
+/// 是一个**确定的失败态**：不落标记时，卡片徽章不变红，而卡片上那句话写着
+/// 「会话已被吊销」—— 同一个账号，两个地方说着矛盾的话。
+///
+/// ## 防抖（与保活路径同款）
+///
+/// 积分查询是**只读路径**，用户点一下卡片就跑一次。若每次都写库，就是「点一次卡片
+/// 写一次全库」，`updatedAt` 也会一直跳。所以：标记已为 true **且原因相同**才跳过；
+/// 原因变了仍要更新（从「刷新失败」变成「会话被吊销」，用户该看到的提示不一样）。
+///
+/// ## 为什么按 id 重读而不是 upsert 传进来的快照
+///
+/// 调用方传的 `account` 可能已过期；直接 upsert 会把并发的其它更新
+/// （例如刚落盘的新 `access_token`）覆盖回去。
+fn mark_session_revoked(region: Region, account: &Value) {
+    let reason = SESSION_REVOKED_REASON;
+    let already = account.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+        && account.get("needs_relogin_reason").and_then(Value::as_str) == Some(reason);
+    if already {
+        return;
+    }
+    let Some(id) = account
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let Some(mut stored) = crate::modules::account::find_account_for(region, id) else {
+        return;
+    };
+    stored["needs_relogin"] = json!(true);
+    stored["needs_relogin_reason"] = json!(reason);
+    let _ = crate::modules::account::upsert_account_for(region, &stored);
+}
+
+/// 失败结果的**机器可读**原因：登录会话已被服务端吊销（refresh token 失效）。
+///
+/// issue #246 的现场：本地 `expiresAt` 还有 27 天，服务端却 401 —— 「过期时间」
+/// 这条线索永远发现不了吊销，只能靠业务码 12153 / `invalid_grant` 判。
+///
+/// 前端拿它决定要不要把「从本机导入 / 重新登录」这个出口摆在卡片上。
+/// ⚠️ 与 [`ENCRYPTED_CREDENTIAL_REASON`] 同守一条契约：判据是**这个字段**，不是中文文案。
+pub const SESSION_REVOKED_REASON: &str = "session_revoked";
+
+/// 失败结果的**机器可读**原因：凭据被服务端拒绝，但**不是**吊销（普通 401/403）。
+///
+/// 与 [`SESSION_REVOKED_REASON`] 分开是因为下一步不同：这一类刷新有可能自愈，
+/// 界面不必催着用户重新登录。
+pub const UNAUTHORIZED_REASON: &str = "unauthorized";
+
 /// 失败结果的**机器可读**原因：凭据是客户端 5.6 的加密信封（我方解不开）。
 ///
 /// 前端拿它决定要不要在错误旁边挂「用 OAuth 扫码添加」按钮。
@@ -927,6 +1052,20 @@ pub async fn get_credit_expiry_for(region: Region, account: &Value) -> Value {
     if let Some(resources) =
         normalized_new_resources(&responses.summary, &responses.paid, &responses.free, now)
     {
+        // ★ 空包不是终点 —— 第一版就死在这次提前 return 上。
+        //
+        // `has_resource_packages` 对 `{"Packages":[]}` 判 true ⇒ 企业 / 教育公益版账号
+        // 拿到的是 `Some(vec![])`，在这里直接返回一个「0 额度」结果，下面那段企业配额
+        // 兜底永远执行不到，合并后编译出来照样显示 0。
+        //
+        // 个人账号保持原语义：空就是没有额度，不额外发请求。
+        if should_probe_enterprise_quota(&resources, &responses.account) {
+            if let Some(resource) =
+                try_enterprise_quota_resource(region, &responses.account, now).await
+            {
+                return credit_result(account, vec![resource], now);
+            }
+        }
         return credit_result(account, resources, now);
     }
 
@@ -965,25 +1104,137 @@ pub async fn get_credit_expiry_for(region: Region, account: &Value) -> Value {
     // 不在这里再做一次 401 刷新：`fallback_account` 来自 `fetch_new_resource_responses`，
     // 若三条新接口撞过 401 已经刷新并落盘，这里携带的就是新 token；
     // 再刷一次会重蹈「用旧 refresh token 覆盖新 token」的覆辙，而收益为零。
-    if region == Region::Cn && enterprise_id(&fallback_account).is_some() {
-        let usage = fetch_enterprise_user_usage_for(region, &fallback_account).await;
-        if is_success(&usage) {
-            if let Some(resource) = enterprise_usage_resource(&usage, now) {
-                return credit_result(account, vec![resource], now);
-            }
-        }
+    if let Some(resource) = try_enterprise_quota_resource(region, &fallback_account, now).await {
+        return credit_result(account, vec![resource], now);
     }
 
-    json!({
+    let revoked = is_session_revoked(&response);
+    if revoked {
+        mark_session_revoked(region, account);
+    }
+    let mut failure = json!({
         "ok": false,
         "accountId": account_id,
         "accountName": account_display_name(account),
         "error": response_error(&response),
-    })
+    });
+    // ★ 机器可读原因（issue #246）：前端据此在错误旁边挂「从本机导入 / 重新登录」出口。
+    //   与 `encrypted_credential` 同一个契约字段，判据**不得**退化成匹配中文文案。
+    if revoked {
+        failure["reason"] = json!(SESSION_REVOKED_REASON);
+    } else if response_code(&response).is_some_and(|code| code == 401 || code == 403) {
+        failure["reason"] = json!(UNAUTHORIZED_REASON);
+    }
+    failure
 }
 
 #[cfg(test)]
 mod tests {
+    /// ★ 回归 #247（最后一条技术债）：吊销时**落 needs_relogin**，原因变化时会更新。
+    ///
+    /// 为什么需要防抖：积分查询是**只读路径**，用户点一下卡片就跑一次。若每次都
+    /// `upsert_account_for`，就是「点一次卡片写一次全库」，`updatedAt` 也会一直跳 ——
+    /// 用户看到的是「什么都没做，账号库却在变」。
+    ///
+    /// 可证伪：删掉 `mark_session_revoked` 的 `already` 早退，最后一条断言仍会过
+    /// （原因相同），但「原因不同必须更新」那条会抓出「无脑早退」的错实现 ——
+    /// 两个方向都钉住，才不是只测了一半。
+    #[test]
+    fn revoked_session_is_marked_and_reason_updates() {
+        let home = std::env::temp_dir().join(format!(
+            "credits-revoked-mark-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("创建隔离目录");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+        let region = Region::Cn;
+
+        let account = json!({ "id": "acct-r", "uid": "uid-r", "email": "r@x.y" });
+        crate::modules::account::upsert_account_for(region, &account).expect("铺账号库");
+        let initial = crate::modules::account::find_account_for(region, "acct-r").unwrap();
+        assert!(
+            initial.get("needs_relogin").is_none(),
+            "前置：初始不应带标记: {initial}"
+        );
+
+        mark_session_revoked(region, &account);
+        let stored = crate::modules::account::find_account_for(region, "acct-r").unwrap();
+        assert_eq!(stored["needs_relogin"], json!(true), "吊销必须落标记");
+        assert_eq!(
+            stored["needs_relogin_reason"],
+            json!(SESSION_REVOKED_REASON)
+        );
+
+        // 原因不同的历史标记 ⇒ 必须被改写成吊销原因（用户该看到的提示不一样）。
+        let mut other = stored.clone();
+        other["needs_relogin_reason"] = json!("刷新失败(code=1): boom");
+        crate::modules::account::upsert_account_for(region, &other).unwrap();
+        mark_session_revoked(region, &other);
+        let updated = crate::modules::account::find_account_for(region, "acct-r").unwrap();
+        assert_eq!(
+            updated["needs_relogin_reason"],
+            json!(SESSION_REVOKED_REASON),
+            "原因不同时必须更新，否则用户看到的是过时提示"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// ★ 回归 #246：401 不得再回显 openresty / APISIX 的整页标题，必须给可操作的话。
+    ///
+    /// 现场（用户截图原话）：卡片上一行「服务端返回 HTML 错误页：401 Authorization Required」，
+    /// 用户既不知道发生了什么，也不知道该点哪里 —— 这类文案等于没有文案。
+    #[test]
+    fn unauthorized_response_yields_actionable_chinese_message() {
+        // 上游把 HTML 页折成了 code=401 + message，就是现场的形态。
+        let response = json!({
+            "code": 401,
+            "message": "服务端返回 HTML 错误页：401 Authorization Required"
+        });
+        let error = response_error(&response);
+        assert!(!error.contains("HTML"), "不得回显 HTML 字面量: {error}");
+        assert!(
+            !error.contains("Authorization Required"),
+            "不得回显上游英文标题: {error}"
+        );
+        assert!(
+            error.contains("重新登录") || error.contains("从本机导入"),
+            "必须给出下一步动作: {error}"
+        );
+    }
+
+    /// ★ 回归 #246：12153 / invalid_grant 是「被吊销」，不是「过期」。
+    ///
+    /// 两种状态的下一步完全不同：过期可以等自动刷新，吊销刷一百次也不会成功。
+    /// 本地 expiresAt 还有 27 天这条线索也永远发现不了吊销，所以必须看业务码。
+    #[test]
+    fn revoked_session_is_distinguished_from_plain_expiry() {
+        let revoked = json!({
+            "code": 12153,
+            "message": "refresh token failed: idsvc token: invalid_grant: refresh token revoked"
+        });
+        assert!(is_session_revoked(&revoked));
+        let error = response_error(&revoked);
+        assert!(error.contains("吊销"), "必须点明是被吊销: {error}");
+        assert!(
+            error.contains("自动刷新无法恢复"),
+            "必须说清刷新救不回来，否则用户会一直点刷新: {error}"
+        );
+
+        // 反向：普通业务失败不得被误判成吊销。
+        let plain = json!({"code": 500, "message": "服务端开小差了"});
+        assert!(!is_session_revoked(&plain), "非 12153 不得判成吊销");
+        assert_eq!(response_error(&plain), "服务端开小差了");
+    }
+
+    /// 既不是凭据问题、也没有文案 ⇒ 保留原来的「带 code」兜底，不要退化成空串。
+    #[test]
+    fn error_without_message_keeps_the_code_hint() {
+        let error = response_error(&json!({"code": 5000}));
+        assert!(error.contains("5000"), "无文案时必须带 code: {error}");
+    }
+
     use super::*;
 
     fn approx(left: f64, right: f64) {
@@ -1085,6 +1336,41 @@ mod tests {
         );
         assert_eq!(enterprise_id(&json!({"enterpriseId": "   "})), None);
         assert_eq!(enterprise_id(&json!({"enterpriseId": Value::Null})), None);
+    }
+
+    /// 回归：第一版把企业兜底放在旧接口回退之后，但 `{"Packages":[]}` 会被
+    /// `has_resource_packages` 判成有效响应 ⇒ 主流程立刻 `return credit_result([])`，
+    /// 兜底成了死代码。合并后编译出来仍然显示 0，用户报的就是这个。
+    ///
+    /// 可证伪：删掉 `get_credit_expiry_for` 里那段 `should_probe_enterprise_quota` 分支，
+    /// 本用例不会红（它只测谓词），但真实链路会继续显示 0 —— 所以这里同时锁住
+    /// 「空数组仍是有效响应」这个前提，免得有人把它改成 `None` 而以为已经修好。
+    #[test]
+    fn empty_personal_resources_still_probe_enterprise_quota() {
+        let empty_body = json!({"code": 0, "data": {"Packages": []}});
+        let resources = normalized_new_resources(
+            &empty_body,
+            &json!({"code": 0, "data": {"Accounts": []}}),
+            &json!({"code": 0, "data": {"Accounts": []}}),
+            1_800_000_000_000,
+        )
+        .expect("空数组是有效响应，不是 None");
+
+        assert!(resources.is_empty());
+
+        let enterprise = json!({"uid": "u", "enterpriseId": "ent-1", "type": "ultimate"});
+        assert!(
+            should_probe_enterprise_quota(&resources, &enterprise),
+            "企业账号拿到空包时必须继续探企业配额，否则兜底不可达"
+        );
+
+        // 个人账号保持原语义：空包就是没有额度，不发多余请求。
+        let personal = json!({"uid": "u", "type": "personal"});
+        assert!(!should_probe_enterprise_quota(&resources, &personal));
+
+        // 企业账号若自己也有个人资源包，优先用个人包，不该被企业配额覆盖。
+        let non_empty = vec![json!({"packageCode": "TCACA_code_007", "remaining": 10.0})];
+        assert!(!should_probe_enterprise_quota(&non_empty, &enterprise));
     }
 
     /// 企业额度接口按 Bearer 身份推导企业，不应把账号资料里的 tenant ID 当授权参数发送。
