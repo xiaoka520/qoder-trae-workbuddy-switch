@@ -370,6 +370,44 @@ fn api_routes() -> Router {
             "/api/external-credits/loomy/sms/verify",
             post(api_external_credit_loomy_sms_verify),
         )
+        // ---- 外部平台的登录能力 / 应用内登录窗 / 备份导入导出 ----
+        .route(
+            "/api/external-credits/login/describe",
+            get(api_external_login_describe),
+        )
+        .route(
+            "/api/external-credits/doubao/import",
+            post(api_external_credit_doubao_import),
+        )
+        .route(
+            "/api/external-credits/accounts/export",
+            post(api_external_credit_accounts_export),
+        )
+        .route(
+            "/api/external-credits/accounts/export-to-path",
+            post(api_external_credit_accounts_export_to_path),
+        )
+        .route(
+            "/api/external-credits/accounts/import/preview",
+            post(api_external_credit_accounts_import_preview),
+        )
+        .route(
+            "/api/external-credits/accounts/import",
+            post(api_external_credit_accounts_import),
+        )
+        // ---- 应用内登录窗（**仅桌面端**：没有 Webview 就没法采集网页会话）----
+        .route(
+            "/api/external-credits/login/webview/open",
+            post(api_external_login_webview_desktop_only),
+        )
+        .route(
+            "/api/external-credits/login/webview/close",
+            post(api_external_login_webview_desktop_only),
+        )
+        .route(
+            "/api/external-credits/login/webview/harvest",
+            post(api_external_login_webview_desktop_only),
+        )
         .route(
             "/api/external-gateway/status",
             get(api_external_gateway_status),
@@ -3562,12 +3600,16 @@ async fn api_external_credit_raccoon_authorize_start() -> Response {
 
 async fn api_external_credit_raccoon_authorize_status(RawQuery(query): RawQuery) -> Response {
     let login_id = query_value(query.as_deref(), "loginId").unwrap_or_default();
-    json_ok(buddy_switch_core::modules::external_raccoon_login::poll(&login_id))
+    json_ok(buddy_switch_core::modules::external_raccoon_login::poll(
+        &login_id,
+    ))
 }
 
 async fn api_external_credit_raccoon_authorize_cancel(Json(body): Json<Value>) -> Response {
     let login_id = body.get("loginId").and_then(Value::as_str).unwrap_or("");
-    json_ok(buddy_switch_core::modules::external_raccoon_login::cancel(login_id))
+    json_ok(buddy_switch_core::modules::external_raccoon_login::cancel(
+        login_id,
+    ))
 }
 
 /// 从本机 Loomy 桌面客户端只读导入登录态（「没装客户端」是 `imported:false`，不是错误）。
@@ -3592,6 +3634,112 @@ async fn api_external_credit_loomy_sms_verify(Json(body): Json<Value>) -> Respon
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
+}
+
+/// 外部平台的登录能力描述（前端据此渲染抽屉里的方式）。
+async fn api_external_login_describe(RawQuery(query): RawQuery) -> Response {
+    let provider = query_value(query.as_deref(), "provider").unwrap_or_default();
+    let Some(provider) = buddy_switch_core::modules::external_login::Provider::parse(&provider)
+    else {
+        return json_err("暂不支持该积分来源".to_string(), StatusCode::BAD_REQUEST);
+    };
+    json_ok(buddy_switch_core::modules::external_login::describe(
+        provider,
+    ))
+}
+
+/// 从本机豆包桌面客户端**只读**导入登录态。
+///
+/// 「没装客户端」是 `imported:false`（**不是**错误），前端据此给可执行的原因。
+async fn api_external_credit_doubao_import() -> Response {
+    json_ok(buddy_switch_core::modules::external_doubao_import::import())
+}
+
+/// 导出外部平台账号（含凭据，给「换机 / 备份」用）。
+async fn api_external_credit_accounts_export(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str);
+    let account_ids: Vec<String> = body
+        .get("accountIds")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    match buddy_switch_core::modules::external_accounts_backup::export_accounts(
+        provider,
+        &account_ids,
+    ) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 导出外部平台账号到指定路径（含凭据，**凭据不经过前端**）。
+async fn api_external_credit_accounts_export_to_path(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str);
+    let account_ids: Vec<String> = body
+        .get("accountIds")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+    if path.trim().is_empty() {
+        return json_err("缺少导出路径".to_string(), StatusCode::BAD_REQUEST);
+    }
+    match buddy_switch_core::modules::external_accounts_backup::export_accounts_to_path(
+        provider,
+        &account_ids,
+        path,
+    ) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 预览外部平台账号备份文件（**不回显凭据**）。
+async fn api_external_credit_accounts_import_preview(Json(body): Json<Value>) -> Response {
+    let file_text = body.get("fileText").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_accounts_backup::preview_import(file_text) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 导入外部平台账号备份文件（按文件内索引勾选）。
+async fn api_external_credit_accounts_import(Json(body): Json<Value>) -> Response {
+    let file_text = body.get("fileText").and_then(Value::as_str).unwrap_or("");
+    let indices: Vec<usize> = body
+        .get("indices")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_u64().map(|number| number as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    match buddy_switch_core::modules::external_accounts_backup::import_accounts(file_text, &indices)
+    {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 应用内登录窗 + Cookie 收割是**宿主能力**（headless 形态没有 `Webview`）。
+///
+/// 与 Qoder 逐包的拒绝不同，这里的拒绝**不影响别的登录路径**：
+/// 豆包还可以用「从本机导入」，小浣熊 / Loomy 的授权流程也不经过这个窗口。
+/// 所以文案要引导用户「改用别的登录方式」，而不是「该功能不可用」。
+async fn api_external_login_webview_desktop_only() -> Response {
+    json_err(
+        "应用内登录窗需要桌面版：当前运行的是一体化服务端/命令行形态，没有内嵌浏览器。豆包仍可用「从本机导入」读取桌面客户端的登录态，小浣熊与 Loomy 的授权流程也不受影响。".to_string(),
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 async fn api_external_gateway_status(RawQuery(query): RawQuery) -> Response {
@@ -6294,6 +6442,20 @@ mod tests {
             .as_path()
     }
 
+    /// 在 `/api/gateway/keys` 的响应里按 **id** 取一条记录。
+    ///
+    /// ★ 为什么按 id 而不是按位置：网关 Key 库是**共享**的（`WB_SHARED_STATE`
+    /// 进程级单例），同一进程里跑多个测试时列表里会有别的用例留下的记录。
+    /// `keys[0]` 会随执行顺序漂到**别的**记录上，失败信息也就指不到真因。
+    fn key_by_id<'a>(body: &'a Value, id: &str) -> &'a Value {
+        body["keys"]
+            .as_array()
+            .expect("keys must be an array")
+            .iter()
+            .find(|record| record["id"] == json!(id))
+            .unwrap_or_else(|| panic!("找不到 id={id} 的 Key 记录: {body}"))
+    }
+
     fn exact_keys(value: &Value) -> BTreeSet<String> {
         value
             .as_object()
@@ -7352,11 +7514,16 @@ mod tests {
             ])
         );
 
-        // keys：空列表 + 仅 keys 键。
+        // keys：仅 keys 键。
+        //
+        // ⚠️ 这里**不断言空列表**：Key 库是进程级共享的（`WB_SHARED_STATE`
+        // 单例），同一进程里别的用例建的 Key 会留在这里。本用例的职责是
+        // **只读路由的契约形状**（键集合 / 类型），不是「库是空的」——
+        // 后者属于 Key 生命周期用例，且要靠「按 id 断言」而不是数条数。
         let (status, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(exact_keys(&body), set_of(&["keys"]));
-        assert_eq!(body["keys"], json!([]));
+        assert!(body["keys"].is_array(), "keys 必须是数组（可为空）");
 
         // models：CatalogSnapshot 顶层键。
         let (status, body) = call_api(Method::GET, "/api/gateway/models", None).await;
@@ -7823,6 +7990,26 @@ mod tests {
         let _guard = test_guard();
         isolated_home();
 
+        // ★ 先建一把「常驻」Key。
+        //
+        // 本用例后面要验证「吊销 → 恢复 → 再吊销 → 删除」这条全链路。
+        // 但管理面有一条**产品护栏**（`apikey.rs::would_lock_out`，c9f629f0 引入）：
+        // 「最后一把启用中的 Key 不许吊销」—— 那是防止把用户锁在门外，不是缺陷。
+        // 既然库里有这一条，用例就必须**造出「不是最后一把」的局面**：
+        // 只建一把就吊销，护栏会（正确地）回 400，用例便红在一步与被测特性
+        //（凭据不泄露）无关的断言上。这条是**用例未跟上产品**，不是回归。
+        let (status, body) = call_api(
+            Method::POST,
+            "/api/gateway/keys",
+            Some(json!({"name": "e2-keepalive", "region": "cn"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "seed keepalive key: {body}");
+        let keepalive_id = body["record"]["id"]
+            .as_str()
+            .expect("keepalive record id")
+            .to_string();
+
         // create：明文随创建响应返回（此刻**不落盘**，用户选「保存到本软件」后才随列表下发）。
         let (status, body) = call_api(
             Method::POST,
@@ -7846,10 +8033,13 @@ mod tests {
         // list：掩码 + 可空明文字段；hash / sha256 摘要仍绝不下发。
         let (status, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
         assert_eq!(status, StatusCode::OK);
-        let keys = body["keys"].as_array().expect("keys array");
-        assert_eq!(keys.len(), 1);
+        // ★ 按 **id** 取记录，不按位置（`keys[0]`）。
+        //   本用例为了绕开「最后一把 Key 不许吊销」的护栏而多建了一把常驻 Key，
+        //   于是被测 Key 不再一定是列表第一条。用位置索引会让断言指向**另一条**记录，
+        //   而且失败信息会指向一个与被测特性无关的地方。
+        let ours = key_by_id(&body, &record_id);
         assert_eq!(
-            exact_keys(&keys[0]),
+            exact_keys(ours),
             set_of(&[
                 "id",
                 "name",
@@ -7879,7 +8069,7 @@ mod tests {
             ]),
             "list record must be an explicit whitelist"
         );
-        assert!(!keys[0].as_object().unwrap().contains_key("hash"));
+        assert!(!ours.as_object().unwrap().contains_key("hash"));
 
         let serialized = serde_json::to_string(&body).unwrap();
         assert!(
@@ -7887,7 +8077,7 @@ mod tests {
             "list body must not contain a `hash` field"
         );
         // ★ 2026-11-04：创建时不落盘明文 ⇒ 列表默认是 null，用户选「保存到本软件」后才有值。
-        assert!(keys[0]["plaintext"].is_null(), "未保存前列表不得下发明文");
+        assert!(ours["plaintext"].is_null(), "未保存前列表不得下发明文");
         assert!(
             !serialized.contains(&buddy_switch_gateway::apikey::sha256_hex(&plaintext)),
             "list body must not contain the sha256 digest"
@@ -7908,7 +8098,7 @@ mod tests {
         let (status, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            body["keys"][0]["plaintext"],
+            key_by_id(&body, &record_id)["plaintext"],
             json!(plaintext),
             "保存后明文应随列表下发"
         );
@@ -7921,7 +8111,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "已有明文时幂等成功，不改值");
         let (_, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
-        assert_eq!(body["keys"][0]["plaintext"], json!(plaintext), "幂等不覆盖");
+        assert_eq!(
+            key_by_id(&body, &record_id)["plaintext"],
+            json!(plaintext),
+            "幂等不覆盖"
+        );
 
         // 未吊销直接删除 → 400 + 可读错误。
         let (status, body) = call_api(
@@ -7962,9 +8156,9 @@ mod tests {
         assert_eq!(body["ok"], json!(true));
 
         let (_, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
-        assert_eq!(body["keys"][0]["revoked"], json!(true));
+        assert_eq!(key_by_id(&body, &record_id)["revoked"], json!(true));
         assert!(
-            body["keys"][0]["revokedAt"].as_i64().is_some(),
+            key_by_id(&body, &record_id)["revokedAt"].as_i64().is_some(),
             "revokedAt 应落时间戳"
         );
 
@@ -7978,13 +8172,18 @@ mod tests {
         assert_eq!(body["ok"], json!(true));
 
         let (_, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
-        assert_eq!(body["keys"][0]["revoked"], json!(false), "恢复后应回到启用");
+        assert_eq!(
+            key_by_id(&body, &record_id)["revoked"],
+            json!(false),
+            "恢复后应回到启用"
+        );
         assert!(
-            body["keys"][0]["revokedAt"].is_null(),
+            key_by_id(&body, &record_id)["revokedAt"].is_null(),
             "恢复必须清空 revokedAt"
         );
 
-        // 再吊销 → 删除成功 → 列表清空（吊销 → 恢复 → 再吊销 → 删除 全链路可反复）。
+        // 再吊销 → 删除成功 → 被测 Key 从列表消失
+        //（吊销 → 恢复 → 再吊销 → 删除 全链路可反复）。
         let (status, _) = call_api(
             Method::POST,
             "/api/gateway/keys/revoke",
@@ -8002,8 +8201,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], json!(true));
 
+        // ★ 断言的是「**被测那把**已不在列表里」，不是「列表为空」——
+        //   为绕开吊销护栏而建的那把常驻 Key 必须还在（它本来就该在）。
         let (_, body) = call_api(Method::GET, "/api/gateway/keys", None).await;
-        assert_eq!(body["keys"], json!([]));
+        let remaining = body["keys"].as_array().expect("keys array");
+        assert!(
+            !remaining
+                .iter()
+                .any(|record| record["id"] == json!(record_id)),
+            "被删除的 Key 不应再出现在列表里: {body}"
+        );
+        assert!(
+            remaining
+                .iter()
+                .any(|record| record["id"] == json!(keepalive_id)),
+            "常驻 Key 必须保留（它没有被删除）: {body}"
+        );
     }
 
     #[tokio::test]
