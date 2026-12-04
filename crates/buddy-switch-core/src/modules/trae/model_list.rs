@@ -565,8 +565,12 @@ fn parse_model(value: &Value) -> Option<ClientModel> {
         // ★ issue #65：这两项一直随清单下发，此前被丢弃 ⇒ 界面只能显示名字与窗口。
         //   实测（2026-10-21 Trae CN `state.vscdb`）：
         //   `features.consumption_rate.data.rate` = 0.06～1.83；`assistant` 分组整组没有。
-        credits_rate: value
-            .get("features")
+        //
+        // ★ `features` 有两种下发形态（同一份清单里两种都存在）：**对象**与
+        //   **JSON 字符串**。改造前只认对象 ⇒ 字符串形态的条目倍率静默变 `None`，
+        //   界面显示 `—`，而用户以为「上游没给」。两种形态都要认（见 [`features_of`]）。
+        credits_rate: features_of(value)
+            .as_ref()
             .and_then(|features| features.get("consumption_rate"))
             .and_then(|rate| rate.get("data"))
             .and_then(|data| data.get("rate"))
@@ -753,6 +757,35 @@ fn as_f64(value: &Value) -> Option<f64> {
             .parse::<f64>()
             .ok()
             .filter(|rate| rate.is_finite()),
+        _ => None,
+    }
+}
+
+/// 取模型条目的 `features`（计费字段的载体），**两种下发形态都认**。
+///
+/// ## 为什么需要它
+///
+/// `features` 在上游有两种形态，且**同一份清单里两种同时出现**：
+///
+/// - **对象**：`"features": { "consumption_rate": { "data": { "rate": 0.2 } } }`
+/// - **JSON 字符串**：`"features": "{\"consumption_rate\":{\"data\":{\"rate\":0.2}}}"`
+///
+/// 改造前 `parse_model` 直接 `value.get("features").and_then(|f| f.get(...))` ——
+/// 字符串形态上 `.get("consumption_rate")` 恒 `None`（`Value::String` 没有子键），
+/// 于是那批模型的倍率**静默变 `None`**，界面显示 `—`。
+/// 用户看到的是「有些模型有倍率、有些没有」，而真相是解析漏了一种形态。
+///
+/// 解析失败（不是合法 JSON / 不是对象）一律 `None`：宁可显示「未下发」，
+/// 也不拿半截数据冒充上游声明。
+///
+/// ★ **唯一实现**：网页计费目录（`model_list_upstream`）与客户端清单（`parse_model`）
+/// 都必须走这里 —— 两套「两种形态」的判定迟早漂移，而漂移的症状正是本函数要修的那个。
+pub fn features_of(model: &Value) -> Option<Value> {
+    match model.get("features")? {
+        Value::Object(_) => model.get("features").cloned(),
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object),
         _ => None,
     }
 }
@@ -1051,6 +1084,62 @@ mod tests {
 
         assert_eq!(models[3].thinking, ThinkingSupport::Unknown);
         assert_eq!(models[3].credits_rate, None, "没下发就是 None，不编");
+    }
+
+    /// ★ 回归：`features` 的**两种下发形态**都必须读出倍率。
+    ///
+    /// 现场（2026-12-04 实测 Trae CN `state.vscdb`）：同一份 `model_list_map` 里
+    /// 两种形态同时存在 —— 一部分条目是对象，另一部分是**JSON 字符串**。
+    /// 改造前只认对象，字符串形态上 `.get("consumption_rate")` 恒 `None`
+    /// （`Value::String` 没有子键）⇒ 那批模型倍率显示 `—`。
+    ///
+    /// 变异：把 `features_of` 的 `Value::String` 分支删掉 ⇒ 第二条断言红。
+    #[test]
+    fn parse_model_reads_rate_from_both_features_forms() {
+        // 注意 `features` 的第二条是**字符串**（真实下发的形态，含转义引号）。
+        let raw = r#"{
+            "chat_v3": [
+                {"name":"as-object",
+                 "features":{"consumption_rate":{"enable":true,"data":{"rate":0.2}}}},
+                {"name":"as-json-string",
+                 "features":"{\"consumption_rate\":{\"enable\":true,\"data\":{\"rate\":0.06}}}"}
+            ]
+        }"#;
+        let groups = parse_groups(raw);
+        let models = &groups[0].models;
+
+        assert_eq!(
+            models[0].credits_rate,
+            Some(0.2),
+            "对象形态（改造前就支持，防回归）"
+        );
+        assert_eq!(
+            models[1].credits_rate,
+            Some(0.06),
+            "JSON 字符串形态也必须读出倍率：只认对象会让这批模型静默显示 —"
+        );
+    }
+
+    /// `features` 是**坏 JSON 字符串 / 非对象**时一律 `None`，不得造数。
+    #[test]
+    fn features_of_rejects_malformed_forms() {
+        for entry in [
+            r#"{"name":"broken","features":"{not json"}"#,
+            r#"{"name":"array","features":"[1,2,3]"}"#,
+            r#"{"name":"number","features":"42"}"#,
+            r#"{"name":"plain-string","features":"hello"}"#,
+            r#"{"name":"null-features","features":null}"#,
+            r#"{"name":"absent"}"#,
+        ] {
+            // 包进分组里 —— `parse_groups` 认的是 `{ function: [model, …] }`。
+            let raw = format!(r#"{{"chat_v3":[{entry}]}}"#);
+            let groups = parse_groups(&raw);
+            assert_eq!(groups.len(), 1, "该条目本身可解析：{entry}");
+            assert_eq!(
+                groups[0].models[0].credits_rate, None,
+                "坏形态必须回落 None（不编数）：{entry}"
+            );
+        }
     }
 
     /// 默认档不在可选集里 ⇒ 丢弃（否则界面会显示一个传了就被降级的档位）。
