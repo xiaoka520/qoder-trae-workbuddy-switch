@@ -158,7 +158,11 @@ async fn fetch_web_billing_catalog(jwt_value: &str) -> Result<BillingFetch, Stri
         "{WEB_MODELS_BASE_CN}{WEB_MODELS_PATH}?functions={}&show_custom_model=true",
         WEB_BILLING_FUNCTIONS.join(",")
     );
-    let request = crate::modules::trae::credits::trae_http_client()
+    // ⚠️ **分支差异（仅 stable）**：`trae_http_client()` 在 `release/stable` 上
+    // 为出站代理改造过，返回 `Result<Client, String>`（main 上仍是 `&'static Client`）。
+    // ⇒ 这里必须补 `?`，否则 `Result` 上没有 `.get()`。
+    // 失败按「计费字段未合并」上报（调用方已把它当非致命警告处理），不 panic。
+    let request = crate::modules::trae::credits::trae_http_client()?
         .get(url)
         .header("authorization", jwt::authorization_header(jwt_value))
         .header("accept", "application/json")
