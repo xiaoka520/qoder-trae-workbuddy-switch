@@ -259,8 +259,11 @@ fn state_db_candidates(root: &Path) -> [PathBuf; 2] {
 ///    文案里必须写明「抓取于何时」，否则用户会以为是当天的。
 pub fn read_client_model_list(variant: TraeVariant) -> ClientModelList {
     let now = now_ms();
-    if let Some(models) = super::model_list_upstream::fresh_models(variant, now) {
+    if let Some((_fetched_at, models)) = super::model_list_upstream::fresh_models(variant, now) {
+        // ★ 失败原因优先取**落盘**的那份：进程重启后内存里那条已经没了，而用户
+        //   更需要知道「为什么这一列是空的」，而不是一句「来自直连上游」。
         let note = super::model_list_upstream::billing_warning(variant)
+            .or_else(|| super::model_list_upstream::cached_billing_warning(variant))
             .map(|warning| format!("能力清单来自直连上游；{warning}"))
             .unwrap_or_else(|| "清单来自直连上游（不是客户端缓存）".to_string());
         return ClientModelList::from_upstream(variant, models, now, note);
