@@ -145,9 +145,16 @@ fn billing_catalog_from_response(response: &Value) -> BTreeMap<String, ClientMod
     out
 }
 
-async fn fetch_web_billing_catalog(
-    jwt_value: &str,
-) -> Result<BTreeMap<String, ClientModel>, String> {
+/// 一次网页计费抓取的结果：**解析结果 + 原文**。
+///
+/// 两者都要：解析结果用于本次合并，原文用于落盘（读时再解析 —— 与能力清单同一纪律，
+/// 解析规则一改旧缓存自动生效）。
+struct BillingFetch {
+    models: BTreeMap<String, ClientModel>,
+    raw: Value,
+}
+
+async fn fetch_web_billing_catalog(jwt_value: &str) -> Result<BillingFetch, String> {
     let url = format!(
         "{WEB_MODELS_BASE_CN}{WEB_MODELS_PATH}?functions={}&show_custom_model=true",
         WEB_BILLING_FUNCTIONS.join(",")
@@ -171,11 +178,14 @@ async fn fetch_web_billing_catalog(
     }
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|_| format!("网页计费清单非 JSON: {}", truncate(&text, 200)))?;
-    let catalog = billing_catalog_from_response(&parsed);
-    if catalog.is_empty() {
+    let models = billing_catalog_from_response(&parsed);
+    if models.is_empty() {
         return Err("网页计费清单没有可识别模型".to_string());
     }
-    Ok(catalog)
+    Ok(BillingFetch {
+        models,
+        raw: parsed,
+    })
 }
 
 fn merge_billing_catalog(models: &mut [ClientModel], billing: BTreeMap<String, ClientModel>) {
@@ -253,16 +263,36 @@ pub fn billing_warning(variant: TraeVariant) -> Option<String> {
 ///
 /// 为什么不存解析结果：`ClientModel` 的字段会随版本增删，存成结构体后旧缓存会在
 /// 新版本里变成「字段全 None」的僵尸数据；存原文则解析规则一改就自动生效。
+///
+/// ## ★ `billing` 必须一起落盘（否则倍率在重读时**必然**丢）
+///
+/// 两个上游接口各管一半事实：能力（模型 / 档位 / 上下文）来自 IDE 接口，
+/// 计费（倍率 / 折扣 / 限免）来自网页计费目录。改造前只把 IDE 那份原文落盘
+/// ⇒ 刷新成功后的**下一次**读取（管理面刷新完立刻重读、以及进程重启后）拿到的是
+/// 「没有计费字段」的清单，界面上整列倍率变 `—`。表现就是「点了从上游拉取、
+/// 也提示拉到了 N 个模型，但倍率列还是空的」。
+/// 所以计费原文与失败原因都要与能力原文**同生同灭**地存进同一个文件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CacheFile {
     fetched_at_ms: i64,
     #[serde(default)]
     response: Value,
+    /// 网页计费目录的**原文**（`/api/remote/v1/models` 的响应）；没取到为 `null`。
+    #[serde(default)]
+    billing: Value,
+    /// 本次计费合并失败的原因（跨进程重启也要能看到「为什么倍率是空的」）。
+    #[serde(default)]
+    billing_warning: Option<String>,
 }
 
 /// 记下这次的原文与时刻。写失败不算错误（缓存是加速手段，不是数据）。
-pub fn write_cache(variant: TraeVariant, response: &Value) -> Result<(), String> {
+pub fn write_cache(
+    variant: TraeVariant,
+    response: &Value,
+    billing: Option<&Value>,
+    billing_warning: Option<&str>,
+) -> Result<(), String> {
     let path = cache_file_for(variant);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -272,40 +302,71 @@ pub fn write_cache(variant: TraeVariant, response: &Value) -> Result<(), String>
         &CacheFile {
             fetched_at_ms: crate::modules::config::now_ms(),
             response: response.clone(),
+            billing: billing.cloned().unwrap_or(Value::Null),
+            billing_warning: billing_warning.map(str::to_string),
         },
     )
 }
 
 /// 读缓存的原文与抓取时刻；没有缓存 / 文件损坏 ⇒ `None`（**不是错误**）。
 pub fn read_cache(variant: TraeVariant) -> Option<(i64, Value)> {
+    read_cache_file(variant).map(|cache| (cache.fetched_at_ms, cache.response))
+}
+
+/// 读整份缓存（含计费原文与失败原因）。
+fn read_cache_file(variant: TraeVariant) -> Option<CacheFile> {
     let cache: CacheFile = store::read_json(&cache_file_for(variant));
     if cache.fetched_at_ms <= 0 || cache.response.is_null() {
         return None;
     }
-    Some((cache.fetched_at_ms, cache.response))
+    Some(cache)
 }
 
-/// 新鲜的解析结果；没有缓存或已过期 ⇒ `None`。
-pub fn fresh_models(variant: TraeVariant, now_ms: i64) -> Option<Vec<ClientModel>> {
-    let (fetched_at, response) = read_cache(variant)?;
-    if now_ms.saturating_sub(fetched_at) > CACHE_TTL_MS {
+/// 缓存里记下的「计费合并失败原因」（跨进程重启仍然有效）。
+pub fn cached_billing_warning(variant: TraeVariant) -> Option<String> {
+    read_cache_file(variant).and_then(|cache| cache.billing_warning)
+}
+
+/// 缓存原文 → 模型清单：能力来自 IDE 原文，计费来自同一次抓取的网页原文。
+///
+/// 两半都按**原文**重新解析（而不是存结构体），所以解析规则一改，旧缓存自动跟着变。
+fn models_of_cache(cache: &CacheFile) -> Vec<ClientModel> {
+    let mut models = parse_detail_params(&cache.response);
+    if models.is_empty() {
+        return models;
+    }
+    if !cache.billing.is_null() {
+        let catalog = billing_catalog_from_response(&cache.billing);
+        if !catalog.is_empty() {
+            merge_billing_catalog(&mut models, catalog);
+        }
+    }
+    models
+}
+
+/// 新鲜的解析结果（含落盘的计费字段）；没有缓存或已过期 ⇒ `None`。
+///
+/// 返回抓取时刻 —— 调用方要拿它和客户端缓存的写入时间比新旧。
+pub fn fresh_models(variant: TraeVariant, now_ms: i64) -> Option<(i64, Vec<ClientModel>)> {
+    let cache = read_cache_file(variant)?;
+    if now_ms.saturating_sub(cache.fetched_at_ms) > CACHE_TTL_MS {
         return None;
     }
-    let models = parse_detail_params(&response);
+    let models = models_of_cache(&cache);
     if models.is_empty() {
         return None;
     }
-    Some(models)
+    Some((cache.fetched_at_ms, models))
 }
 
 /// 过期的解析结果（客户端也读不到时的兜底），`None` = 从没抓过。
 pub fn stale_models(variant: TraeVariant) -> Option<(i64, Vec<ClientModel>)> {
-    let (fetched_at, response) = read_cache(variant)?;
-    let models = parse_detail_params(&response);
+    let cache = read_cache_file(variant)?;
+    let models = models_of_cache(&cache);
     if models.is_empty() {
         return None;
     }
-    Some((fetched_at, models))
+    Some((cache.fetched_at_ms, models))
 }
 
 /* ══════════════════════ 解析（纯函数）══════════════════════ */
@@ -517,16 +578,26 @@ pub async fn refresh(variant: TraeVariant) -> Result<Vec<ClientModel>, String> {
     // Capability metadata comes from the IDE endpoint; billing metadata comes
     // from the web endpoint. Merge by model name so neither source overwrites
     // the facts owned by the other. Billing failure is explicit but non-fatal.
-    let billing_warning = match fetch_web_billing_catalog(&account.jwt).await {
-        Ok(catalog) => {
-            merge_billing_catalog(&mut models, catalog);
-            None
+    let (billing, billing_warning) = match fetch_web_billing_catalog(&account.jwt).await {
+        Ok(fetched) => {
+            // 落盘用**原文**（与能力原文同一套「存原文、读时再解析」纪律），
+            // 因此这里保留响应体而不是解析结果。
+            merge_billing_catalog(&mut models, fetched.models);
+            (Some(fetched.raw), None)
         }
-        Err(error) => Some(format!("网页计费字段未合并：{error}")),
+        Err(error) => (None, Some(format!("网页计费字段未合并：{error}"))),
     };
     set_billing_warning(variant, billing_warning.clone());
+    // ★ 计费原文与失败原因必须**一起**落盘：只存能力原文的话，下一次读取
+    //   （管理面刷新后立刻重读、以及进程重启后）拿到的清单没有倍率，
+    //   界面整列变 `—` —— 用户看到的就是「拉了也不显示倍率」。
     // 落盘失败不影响本次结果：缓存是加速手段。
-    let _ = write_cache(variant, &parsed);
+    let _ = write_cache(
+        variant,
+        &parsed,
+        billing.as_ref(),
+        billing_warning.as_deref(),
+    );
     Ok(models)
 }
 
@@ -644,6 +715,94 @@ mod tests {
         assert_eq!(flash.efforts, vec!["low", "high"]);
         assert_eq!(flash.thinking, ThinkingSupport::Supported);
         assert_eq!(flash.context_window, Some(200000));
+    }
+
+    /// ★ 回归：计费字段必须**跟着缓存落盘**，否则「拉取成功但倍率仍为空」。
+    ///
+    /// 现场：管理面点「从上游拉取清单」→ 后端 `refresh()` 合并出带倍率的模型并返回，
+    /// 前端立刻 `loadAll()` 重新读清单 → 读的是 `write_cache` 落盘的那份。
+    /// 改造前只落 IDE 能力原文（不含 `consumption_rate`）⇒ 重读后 `credits_rate`
+    /// 全是 `None`，界面整列 `—`，而 toast 已经说过「已拉到 N 个模型」。
+    ///
+    /// 变异：把 `write_cache` 的 `billing` 参数传 `None`（或退回单参签名）⇒ 第二条断言红。
+    #[test]
+    fn billing_fields_survive_a_cache_round_trip() {
+        let capability = fixture();
+        let web = serde_json::json!({
+            "data": [{
+                "name": "deepseek-v4.1-flash",
+                "features": r#"{"consumption_rate":{"data":{"rate":0.12}},"activity_discount":{"consumption_rate":0.06}}"#
+            }]
+        });
+
+        // 模拟 refresh()：合并一次（内存里带倍率）—— 这一步改造前后都成立。
+        let mut merged = parse_detail_params(&capability);
+        merge_billing_catalog(&mut merged, billing_catalog_from_response(&web));
+        assert_eq!(
+            merged[0].credits_rate,
+            Some(0.06),
+            "合并本身应当生效（另一半是既有测试钉住的）"
+        );
+
+        // 关键：**落盘 → 重读**。这是 UI 刷新后真正走的那条路。
+        let cache = CacheFile {
+            fetched_at_ms: crate::modules::config::now_ms(),
+            response: capability,
+            billing: web,
+            billing_warning: None,
+        };
+        let round_tripped = models_of_cache(&cache);
+        let flash = round_tripped
+            .iter()
+            .find(|model| model.name == "deepseek-v4.1-flash")
+            .expect("round trip 后 deepseek 仍在");
+        assert_eq!(
+            flash.credits_rate,
+            Some(0.06),
+            "计费字段必须随缓存一起落盘：只存能力原文会让重读后的倍率变 None"
+        );
+        // 能力字段不得被计费覆盖（两半各管一摊）。
+        assert_eq!(flash.context_window, Some(200000));
+        assert_eq!(flash.efforts, vec!["low", "high", "max"]);
+    }
+
+    /// 计费失败原因也要跨进程有效（否则重启后没人能解释「为什么倍率是空的」）。
+    #[test]
+    fn billing_warning_is_persisted_in_the_cache() {
+        let cache = CacheFile {
+            fetched_at_ms: crate::modules::config::now_ms(),
+            response: fixture(),
+            billing: Value::Null,
+            billing_warning: Some("网页计费字段未合并：HTTP 401".to_string()),
+        };
+        let text = serde_json::to_string(&cache).expect("可序列化");
+        let back: CacheFile = serde_json::from_str(&text).expect("可反序列化");
+        assert_eq!(
+            back.billing_warning.as_deref(),
+            Some("网页计费字段未合并：HTTP 401")
+        );
+        // 没有计费原文时不得凭空造出倍率。
+        assert!(models_of_cache(&back)
+            .iter()
+            .all(|model| model.credits_rate.is_none()));
+    }
+
+    /// 旧缓存（改造前落的，没有 `billing` 键）必须仍可读，不能整份作废。
+    #[test]
+    fn legacy_cache_without_billing_key_still_parses() {
+        let legacy = serde_json::json!({
+            "fetchedAtMs": 1_700_000_000_000_i64,
+            "response": fixture()
+        });
+        let cache: CacheFile = serde_json::from_value(legacy).expect("旧缓存必须可读");
+        assert!(cache.billing.is_null());
+        assert!(cache.billing_warning.is_none());
+        let models = models_of_cache(&cache);
+        assert_eq!(models.len(), 2, "能力清单照常解析");
+        assert!(
+            models.iter().all(|model| model.credits_rate.is_none()),
+            "没有计费原文 ⇒ 倍率为 None（不编数）"
+        );
     }
     /// issue #173 的真实形状（截取）：可见条目 + 隐藏条目 + 内部功能 + 自定义路由。
     fn fixture() -> Value {
