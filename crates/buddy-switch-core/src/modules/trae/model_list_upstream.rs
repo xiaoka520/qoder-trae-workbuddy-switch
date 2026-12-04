@@ -125,11 +125,10 @@ fn billing_catalog_from_response(response: &Value) -> BTreeMap<String, ClientMod
         else {
             continue;
         };
-        let features = item
-            .get("features")
-            .and_then(Value::as_str)
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .or_else(|| item.get("features").cloned());
+        // ★ 走 `model_list::features_of` 这个**唯一实现**，不再在这里另写一份
+        //   「对象 / JSON 字符串」的判定：两套判定迟早漂移，而漂移的症状正是
+        //   「有的模型有倍率、有的没有」。
+        let features = crate::modules::trae::model_list::features_of(item);
         if let Some(mut billing) =
             crate::modules::trae::model_list::parse_billing_features(features.as_ref())
         {
