@@ -978,6 +978,8 @@ export interface TraeClientModelList {
   groups: TraeClientModelGroup[];
   /** 读不到的原因，或「客户端里存有多份缓存」这类提示。 */
   note: string | null;
+  /** 网页计费数据未能合并到上游清单的原因。 */
+  billingWarning?: string | null;
 }
 
 /** 客户端模型清单的一个 function 分组。 */

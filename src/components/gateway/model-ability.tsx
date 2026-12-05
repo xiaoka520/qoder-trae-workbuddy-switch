@@ -122,6 +122,8 @@ export interface CreditsCellProps {
   rate: number | null | undefined;
   /** 上游标记的免费模型（倍率为 0）。 */
   free?: boolean;
+  /** 缺少倍率时可展示调用方提供的原因。 */
+  missingReason?: string;
   /** 同格附加内容（如 Qoder 的错峰活动徽标）—— 由调用方注入，本文件不认识平台。 */
   extra?: ReactNode;
 }
@@ -137,7 +139,7 @@ function formatRate(rate: number): string {
 }
 
 /** 「积分倍率」单元格：免费 → 「免费」；有倍率 → `×0.79`；都没有 → `—`（带原因）。 */
-export function CreditsCell({ rate, free = false, extra }: CreditsCellProps) {
+export function CreditsCell({ rate, free = false, missingReason, extra }: CreditsCellProps) {
   const t = useT();
   const hasRate = typeof rate === "number" && Number.isFinite(rate);
   return (
@@ -160,7 +162,7 @@ export function CreditsCell({ rate, free = false, extra }: CreditsCellProps) {
           className="text-muted-foreground"
           data-act="gw-model-credits"
           data-credits=""
-          title={t("shared.gateway.models.creditsNone")}
+          title={missingReason ?? t("shared.gateway.models.creditsNone")}
         >
           —
         </span>

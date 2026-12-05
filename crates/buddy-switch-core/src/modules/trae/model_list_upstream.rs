@@ -41,7 +41,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -174,13 +173,10 @@ async fn fetch_web_billing_catalog(jwt_value: &str) -> Result<BillingFetch, Stri
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
     if status != 200 {
-        return Err(format!(
-            "网页计费清单返回 HTTP {status}: {}",
-            truncate(&text, 200)
-        ));
+        return Err(format!("网页计费清单返回 HTTP {status}"));
     }
     let parsed: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("网页计费清单非 JSON: {}", truncate(&text, 200)))?;
+        .map_err(|_| "网页计费清单返回了非 JSON 数据".to_string())?;
     let models = billing_catalog_from_response(&parsed);
     if models.is_empty() {
         return Err("网页计费清单没有可识别模型".to_string());
@@ -228,40 +224,6 @@ pub fn cache_file_for(variant: TraeVariant) -> PathBuf {
     ))
 }
 
-/// Billing failures remain visible beside a successful capability catalog.
-///
-/// The two upstream endpoints own different data. A billing outage must not
-/// turn a valid capability list into an empty "missing" response, but the UI
-/// still needs an explicit reason when rates could not be merged.
-static BILLING_WARNINGS: OnceLock<std::sync::Mutex<BTreeMap<String, Arc<str>>>> = OnceLock::new();
-
-fn billing_warning_slot() -> &'static std::sync::Mutex<BTreeMap<String, Arc<str>>> {
-    BILLING_WARNINGS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
-}
-
-fn set_billing_warning(variant: TraeVariant, warning: Option<String>) {
-    let Ok(mut warnings) = billing_warning_slot().lock() else {
-        return;
-    };
-    match warning {
-        Some(warning) => {
-            warnings.insert(variant.as_str().to_string(), Arc::<str>::from(warning));
-        }
-        None => {
-            warnings.remove(variant.as_str());
-        }
-    }
-}
-
-/// Warning for a successful capability fetch whose billing merge failed.
-pub fn billing_warning(variant: TraeVariant) -> Option<String> {
-    billing_warning_slot().lock().ok().and_then(|warnings| {
-        warnings
-            .get(variant.as_str())
-            .map(|warning| warning.to_string())
-    })
-}
-
 /// 落盘的缓存：**原文照存**，读的时候再解析。
 ///
 /// 为什么不存解析结果：`ClientModel` 的字段会随版本增删，存成结构体后旧缓存会在
@@ -289,7 +251,7 @@ struct CacheFile {
     billing_warning: Option<String>,
 }
 
-/// 记下这次的原文与时刻。写失败不算错误（缓存是加速手段，不是数据）。
+/// 记下这次的原文与时刻，供管理面回读。
 pub fn write_cache(
     variant: TraeVariant,
     response: &Value,
@@ -325,11 +287,6 @@ fn read_cache_file(variant: TraeVariant) -> Option<CacheFile> {
     Some(cache)
 }
 
-/// 缓存里记下的「计费合并失败原因」（跨进程重启仍然有效）。
-pub fn cached_billing_warning(variant: TraeVariant) -> Option<String> {
-    read_cache_file(variant).and_then(|cache| cache.billing_warning)
-}
-
 /// 缓存原文 → 模型清单：能力来自 IDE 原文，计费来自同一次抓取的网页原文。
 ///
 /// 两半都按**原文**重新解析（而不是存结构体），所以解析规则一改，旧缓存自动跟着变。
@@ -347,29 +304,45 @@ fn models_of_cache(cache: &CacheFile) -> Vec<ClientModel> {
     models
 }
 
+pub(super) struct CachedModels {
+    pub fetched_at_ms: i64,
+    pub models: Vec<ClientModel>,
+    pub billing_warning: Option<String>,
+}
+
 /// 新鲜的解析结果（含落盘的计费字段）；没有缓存或已过期 ⇒ `None`。
-///
-/// 返回抓取时刻 —— 调用方要拿它和客户端缓存的写入时间比新旧。
-pub fn fresh_models(variant: TraeVariant, now_ms: i64) -> Option<(i64, Vec<ClientModel>)> {
+pub(super) fn fresh_models(variant: TraeVariant, now_ms: i64) -> Option<CachedModels> {
     let cache = read_cache_file(variant)?;
     if now_ms.saturating_sub(cache.fetched_at_ms) > CACHE_TTL_MS {
         return None;
     }
-    let models = models_of_cache(&cache);
-    if models.is_empty() {
-        return None;
-    }
-    Some((cache.fetched_at_ms, models))
+    cached_models(cache)
 }
 
 /// 过期的解析结果（客户端也读不到时的兜底），`None` = 从没抓过。
-pub fn stale_models(variant: TraeVariant) -> Option<(i64, Vec<ClientModel>)> {
-    let cache = read_cache_file(variant)?;
+pub(super) fn stale_models(variant: TraeVariant) -> Option<CachedModels> {
+    cached_models(read_cache_file(variant)?)
+}
+
+fn cached_models(cache: CacheFile) -> Option<CachedModels> {
     let models = models_of_cache(&cache);
     if models.is_empty() {
         return None;
     }
-    Some((cache.fetched_at_ms, models))
+    let billing_warning = cache.billing_warning.or_else(|| {
+        if cache.billing.is_null() {
+            Some("缓存中缺少网页计费清单，请从上游重新拉取".to_string())
+        } else if models.iter().all(|model| model.credits_rate.is_none()) {
+            Some("网页计费清单未能为当前模型提供可用倍率".to_string())
+        } else {
+            None
+        }
+    });
+    Some(CachedModels {
+        fetched_at_ms: cache.fetched_at_ms,
+        models,
+        billing_warning,
+    })
 }
 
 /* ══════════════════════ 解析（纯函数）══════════════════════ */
@@ -590,17 +563,16 @@ pub async fn refresh(variant: TraeVariant) -> Result<Vec<ClientModel>, String> {
         }
         Err(error) => (None, Some(format!("网页计费字段未合并：{error}"))),
     };
-    set_billing_warning(variant, billing_warning.clone());
     // ★ 计费原文与失败原因必须**一起**落盘：只存能力原文的话，下一次读取
     //   （管理面刷新后立刻重读、以及进程重启后）拿到的清单没有倍率，
     //   界面整列变 `—` —— 用户看到的就是「拉了也不显示倍率」。
-    // 落盘失败不影响本次结果：缓存是加速手段。
-    let _ = write_cache(
+    write_cache(
         variant,
         &parsed,
         billing.as_ref(),
         billing_warning.as_deref(),
-    );
+    )
+    .map_err(|error| format!("已取到上游清单，但保存失败：{error}"))?;
     Ok(models)
 }
 

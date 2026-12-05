@@ -179,6 +179,9 @@ pub struct ClientModelList {
     pub groups: Vec<ClientModelGroup>,
     /// 读不到时说明原因；正常时也可能带「检测到多份缓存」这类提示。
     pub note: Option<String>,
+    /// 网页计费数据缺失、拉取失败或未匹配到可用倍率时的说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_warning: Option<String>,
 }
 
 impl ClientModelList {
@@ -193,6 +196,7 @@ impl ClientModelList {
             uid: None,
             groups: Vec::new(),
             note: Some(note.into()),
+            billing_warning: None,
         }
     }
 
@@ -206,6 +210,7 @@ impl ClientModelList {
         models: Vec<ClientModel>,
         read_at: i64,
         note: String,
+        billing_warning: Option<String>,
     ) -> Self {
         Self {
             variant: variant.as_str().to_string(),
@@ -219,6 +224,7 @@ impl ClientModelList {
                 models,
             }],
             note: Some(note),
+            billing_warning,
         }
     }
 }
@@ -259,14 +265,14 @@ fn state_db_candidates(root: &Path) -> [PathBuf; 2] {
 ///    文案里必须写明「抓取于何时」，否则用户会以为是当天的。
 pub fn read_client_model_list(variant: TraeVariant) -> ClientModelList {
     let now = now_ms();
-    if let Some((_fetched_at, models)) = super::model_list_upstream::fresh_models(variant, now) {
-        // ★ 失败原因优先取**落盘**的那份：进程重启后内存里那条已经没了，而用户
-        //   更需要知道「为什么这一列是空的」，而不是一句「来自直连上游」。
-        let note = super::model_list_upstream::billing_warning(variant)
-            .or_else(|| super::model_list_upstream::cached_billing_warning(variant))
-            .map(|warning| format!("能力清单来自直连上游；{warning}"))
-            .unwrap_or_else(|| "清单来自直连上游（不是客户端缓存）".to_string());
-        return ClientModelList::from_upstream(variant, models, now, note);
+    if let Some(cache) = super::model_list_upstream::fresh_models(variant, now) {
+        return ClientModelList::from_upstream(
+            variant,
+            cache.models,
+            now,
+            "清单来自直连上游".to_string(),
+            cache.billing_warning,
+        );
     }
     let dirs = candidate_dirs(variant);
     if dirs.is_empty() {
@@ -334,8 +340,8 @@ pub fn read_client_model_list(variant: TraeVariant) -> ClientModelList {
 
 /// 过期的直连缓存 → 清单（带「抓取于 N 小时前」的说明）；没有缓存 ⇒ `None`。
 fn stale_upstream_models(variant: TraeVariant, now: i64) -> Option<ClientModelList> {
-    let (fetched_at, models) = super::model_list_upstream::stale_models(variant)?;
-    let hours = now.saturating_sub(fetched_at) / 3_600_000;
+    let cache = super::model_list_upstream::stale_models(variant)?;
+    let hours = now.saturating_sub(cache.fetched_at_ms) / 3_600_000;
     let age = if hours <= 0 {
         "不到 1 小时前".to_string()
     } else {
@@ -343,9 +349,10 @@ fn stale_upstream_models(variant: TraeVariant, now: i64) -> Option<ClientModelLi
     };
     Some(ClientModelList::from_upstream(
         variant,
-        models,
+        cache.models,
         now,
         format!("客户端缓存不可用，展示的是 {age}从上游直连抓取的清单"),
+        cache.billing_warning,
     ))
 }
 
@@ -394,6 +401,7 @@ fn read_dir_model_list(
         uid: hit.uid,
         groups,
         note,
+        billing_warning: None,
     }))
 }
 

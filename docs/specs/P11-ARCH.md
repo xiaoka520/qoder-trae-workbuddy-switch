@@ -128,6 +128,8 @@ pub fn is_disabled(store: &DisabledModels, region: Region, model_id: &str) -> bo
 | Trae | 客户端 `state.vscdb` 的 `reasoning_effort_config.options` | `features.consumption_rate.data.rate` | `support_thinking:false` → 不支持；整块缺失 → **该程序位未下发** |
 | Qoder | 官方 `thinking_efforts` | 官方 `price_factor` | `is_reasoning:false` → 不支持；否则未下发 |
 
+- Trae 国内版支持手动从上游拉取模型清单和网页计费清单，已有清单时也能重试。
+  计费请求失败、旧缓存缺少计费数据或没有匹配到任何倍率时，仍可展示模型，并显示计费原因。
 - ★ **词表不归一**：WB 是 `off/minimal/low/medium/high/xhigh/max`，Trae 实测只有
   `light/high/extra_high`，Qoder 是官方那一套。强行映射（把 `xhigh` 标成 `extra_high`）
   会造出一个**实际不存在**的等价关系 ⇒ 一律按平台原样显示。
