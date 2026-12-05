@@ -307,9 +307,9 @@ export default function TraeApiServicePage() {
   /**
    * ★ issue #173（opt-in）：用**账号池凭据**直连上游抓一次清单。
    *
-   * 只由用户在空态里显式点击触发 —— 每次点击都是一次带账号 JWT 的上游请求，
+   * 只由用户显式点击触发 —— 每次点击都是一次带账号 JWT 的上游请求，
    * 不做自动刷新、不做轮询（与本仓「打上游默认关」的纪律一致）。
-   * 抓完无论成败都重取快照：失败时后端返回的原因会通过 `note` 出现在来源条上。
+   * 拉取后重读快照，计费失败的原因会随清单一同显示。
    */
   const [fetchingUpstream, setFetchingUpstream] = useState(false);
   const onFetchUpstreamModels = useCallback(
@@ -320,9 +320,16 @@ export default function TraeApiServicePage() {
         const data = await api.refreshTraeClientModels(target);
         if (data.source === "upstream") {
           const count = data.groups.reduce((sum, group) => sum + group.models.length, 0);
-          toast.success(t("trae.gateway.models.fetchUpstreamDone", { n: count }), {
-            id: toastId,
-          });
+          if (data.billingWarning) {
+            toast.warning(t("trae.gateway.models.fetchUpstreamPartial", { n: count }), {
+              id: toastId,
+              description: data.billingWarning,
+            });
+          } else {
+            toast.success(t("trae.gateway.models.fetchUpstreamDone", { n: count }), {
+              id: toastId,
+            });
+          }
         } else {
           // 失败不谎报成功：后端把「没有凭据 / HTTP 状态 / 版本闸门」的原文放在 note 里。
           toast.error(t("trae.gateway.models.fetchUpstreamFail"), {

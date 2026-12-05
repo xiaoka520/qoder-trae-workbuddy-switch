@@ -118,9 +118,7 @@ export function TraeModelList({
   /**
    * ★ issue #173（**opt-in**）：用账号池凭据直连上游抓一次清单。
    *
-   * 只在**客户端缓存读不到**的空态里出现 —— 那不是「少一个按钮」，而是把
-   * 「headless 部署永远拿不到清单」这条死路打开：每次点击都是一次带账号 JWT 的
-   * 上游请求，所以必须由用户显式触发，绝不自动跑。
+   * 国内版可以手动拉取或重试清单。每次点击都会携带账号凭据请求上游。
    */
   onFetchUpstream?: (variant: TraeVariantId) => void | Promise<void>;
   fetchingUpstream?: boolean;
@@ -240,8 +238,9 @@ export function TraeModelList({
    * 来源视图（契约与 WB 共用，词汇不同）。
    *
    * - `kind` 只驱动**徽标语义色**（本地缓存 = 中性，未读取 = 警示）；
-   * - `reason` 恒非空（契约）：后端 `note` 优先，缺失时按「客户端缓存 / 未读取」兜底。
+   * - 本地缓存和空态显示来源原因，直连清单显示计费警告。
    */
+  const billingWarning = displayText(data?.billingWarning);
   const view: CatalogSourceView = {
     kind: upstream ? "live" : loaded ? "cached" : "builtin",
     badgeLabel: t(
@@ -254,7 +253,7 @@ export function TraeModelList({
     badgeVariant: upstream ? "success" : loaded ? "secondary" : "warning",
     identifiedAt: data?.readAt ?? null,
     reason: upstream
-      ? null
+      ? billingWarning
       : (displayText(data?.note) ??
         t(loaded ? "trae.gateway.models.reasonCache" : "trae.gateway.models.reasonMissing")),
     identifiedCount: total,
@@ -287,6 +286,24 @@ export function TraeModelList({
     scope,
     entryOf: () => undefined,
   });
+
+  const fetchUpstreamButton =
+    region === "cn" && onFetchUpstream && active ? (
+      <DemoAction>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={refreshing || busy || fetchingUpstream}
+          title={t("trae.gateway.models.fetchUpstreamHint")}
+          onClick={() => void onFetchUpstream(active.variant)}
+        >
+          {fetchingUpstream ? <Loader2 className="animate-spin" /> : <CloudDownload />}
+          {fetchingUpstream
+            ? t("trae.gateway.models.fetchUpstreamBusy")
+            : t("trae.gateway.models.fetchUpstream")}
+        </Button>
+      </DemoAction>
+    ) : null;
 
   return (
     <div className={cn(className)}>
@@ -335,6 +352,7 @@ export function TraeModelList({
         <span className="text-xs text-muted-foreground">
           {t("trae.gateway.models.summary", { count: total, model: defaultModel })}
         </span>
+        {loaded && fetchUpstreamButton && <div className="ml-auto">{fetchUpstreamButton}</div>}
       </div>
 
       <p className="mb-3 text-xs text-muted-foreground">{t("trae.gateway.models.note")}</p>
@@ -385,24 +403,7 @@ export function TraeModelList({
                   {t("trae.gateway.models.refresh")}
                 </Button>
               </DemoAction>
-              {/* ★ issue #173：客户端缓存读不到时的**第二条来源**（headless / Docker 常见）。
-                  明说「用账号凭据请求上游」，因为它确实会打一次上游 —— 不藏成本。 */}
-              {onFetchUpstream && active ? (
-                <DemoAction>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={refreshing || busy || fetchingUpstream}
-                    title={t("trae.gateway.models.fetchUpstreamHint")}
-                    onClick={() => void onFetchUpstream(active.variant)}
-                  >
-                    {fetchingUpstream ? <Loader2 className="animate-spin" /> : <CloudDownload />}
-                    {fetchingUpstream
-                      ? t("trae.gateway.models.fetchUpstreamBusy")
-                      : t("trae.gateway.models.fetchUpstream")}
-                  </Button>
-                </DemoAction>
-              ) : null}
+              {fetchUpstreamButton}
             </>
           }
           className="py-4"
@@ -459,6 +460,7 @@ export function TraeModelList({
                   <CreditsCell
                     rate={model?.creditsRate ?? active?.gatewayCredits?.get(row.id) ?? null}
                     free={free}
+                    missingReason={billingWarning ?? undefined}
                     extra={
                       discount && !free ? (
                         <span className="rounded bg-warning/15 px-1 py-0.5 text-warning">

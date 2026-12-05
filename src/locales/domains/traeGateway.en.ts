@@ -23,8 +23,9 @@ export const en = {
   /* issue #173: third source = fetched straight from upstream with an account credential. */
   "trae.gateway.models.sourceUpstream": "Direct upstream",
   "trae.gateway.models.fetchUpstream": "Fetch from upstream",
-  "trae.gateway.models.fetchUpstreamHint": "Sends one request to the Trae IDE API using a pooled account credential (hits upstream); failures leave existing data untouched",
+  "trae.gateway.models.fetchUpstreamHint": "Uses a pooled account credential to request Trae model and billing catalogs",
   "trae.gateway.models.fetchUpstreamBusy": "Fetching from upstream…",
+  "trae.gateway.models.fetchUpstreamPartial": "Fetched {n} models, but credit multipliers could not be updated",
   "trae.gateway.models.fetchUpstreamDone": "Fetched {n} models from upstream",
   "trae.gateway.models.fetchUpstreamFail": "Could not fetch the list from upstream",
   /* Fallback reasons (used when the backend `note` is missing) — contract: reason is always non-empty. */
